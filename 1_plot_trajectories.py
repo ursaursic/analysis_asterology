@@ -21,23 +21,27 @@ def main(config_path):
         config = yaml.safe_load(file)
     
     # Define necessary directories based on the configuration
-    dir_plots = os.path.join(config['dir_parent'], '3_Results')
-    dir_analysis = os.path.join(config['dir_parent'], '2_Analysis')
+    dir_plots = os.path.join(config['dir_parent'], '3_output')
+    dir_analysis = os.path.join(config['dir_parent'], '1_analysis')
     dir_measurements_extended = os.path.join(dir_analysis, 'measurements_extended_info')
     subtract_background = config['subtract_background'] 
     subtr_bck_label = 'subtr_bck' if subtract_background else 'no_subtr_bck'
+    df_general_info = load_measurements_info(config['filepath_measurements_info'])
     
 
     # Iterate through all files in the 'measurements_extended_info' directory
-    for filename in os.listdir(dir_measurements_extended):
-        # Construct the full file path and get the base filename without the extension
-        filepath = os.path.join(dir_measurements_extended, filename)
-        filename = filename.split('.')[0]  # Extract base name without extension
+    for (idx, filename) in enumerate(df_general_info['trackmate_file'].apply(lambda x: os.path.basename(x).split('.')[0])):
+        filepath = os.path.join(dir_measurements_extended, f'{filename}_extended.h5')
+
+        magnet_info = get_magnet_info(df_general_info, idx)  # first_pulse and period can be non-integer frames
+        dt = df_general_info['time_interval (s)'].values[idx]
         
         # Read HDF5 file and retrieve the data and metadata
         df = pd.read_hdf(filepath, key='df')  # Load the dataframe
         with pd.HDFStore(filepath, mode='r') as store:
             comments = store.get_storer('df').attrs.metadata  # Retrieve metadata
+
+        print(df['CORRECTED DISPLACEMENT [um]'])
 
         # Create directories for storing plots if they don't already exist
         os.makedirs(os.path.join(dir_plots, 'trajectories'), exist_ok=True)
@@ -50,8 +54,8 @@ def main(config_path):
         for track_id in tqdm(df['TRACK_ID'].unique()):
             df_track = df[df['TRACK_ID'] == track_id]
             # Save plots as PNG files in the appropriate directories
-            plot_trajectories(filename, df_track, comments, save_to_filepath=os.path.join(dir_plots, 'trajectories', f'{filename}_{track_id}_{subtr_bck_label}.png'), show_background_fit=subtract_background)
-            plot_displacement(filename, df_track, comments, save_to_filepath=os.path.join(dir_plots, 'displacement', f'{filename}_{track_id}_{subtr_bck_label}.png'), subtract_background=subtract_background, dt=config['dt'])
+            plot_trajectories(filename, df_track, comments, dt, magnet_info, save_to_filepath=os.path.join(dir_plots, 'trajectories', f'{filename}_{track_id}_{subtr_bck_label}.png'))
+            plot_displacement(filename, df_track, comments, dt, magnet_info, save_to_filepath=os.path.join(dir_plots, 'displacement', f'{filename}_{track_id}_{subtr_bck_label}.png'))
 
 
 if __name__ == "__main__":

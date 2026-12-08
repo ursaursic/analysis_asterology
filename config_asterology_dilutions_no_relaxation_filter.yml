@@ -1,0 +1,24 @@
+filepath_measurements_info: "/Volumes/ursic/Projects/extract_material_properties/aster_rheology/1_analysis/tweezers_info.csv"
+dir_parent: "/Volumes/ursic/Projects/extract_material_properties/aster_rheology"
+
+force_calibration_file: '/Volumes/ursic/Projects/extract_material_properties/calibration_magnetic_tweezers/3_output/calibration_fit_parameters.csv'
+
+recalculate: True
+subtract_background: True
+
+force_ranges: [[0, 10], [10, 20], [20, 30], [30, 40], [40, 50], [50, 100]]
+
+save_to_server: True
+# per-pulse plots in 2_analyze_material_properties.py (one png per pulse, slow)
+plot: False
+
+# appended to the result file names, so this dataset does not overwrite the asterology results
+results_suffix: "_dilutions_no_relaxation_filter"
+
+# keep only pulses with an obvious creep and relaxation response (leave out to use only the basic shape filter)
+pulse_filter:
+  min_creep_snr: 8            # creep >= 8 x noise per frame
+  min_creep_um: 0.3           # and creep >= 0.3 um
+  min_relaxation_snr: 0       # no relaxation required (comparison run)
+  max_rebound_snr: 3          # later in the OFF phase the bead may move back toward the tip by at most 3 x noise
+  max_rebound_fraction: 0.2   # ... or 20% of the creep, whichever is larger

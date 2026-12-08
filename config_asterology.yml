@@ -1,0 +1,12 @@
+filepath_measurements_info: "/Volumes/ursic/Projects/extract_material_properties/aster_rheology/1_analysis/tweezers_info_asterology.csv"
+dir_parent: "/Volumes/ursic/Projects/extract_material_properties/aster_rheology"
+
+force_calibration_file: '/Volumes/ursic/Projects/extract_material_properties/calibration_magnetic_tweezers/3_output/calibration_fit_parameters.csv'
+
+recalculate: True
+subtract_background: True
+
+force_ranges: [[0, 10], [10, 20], [20, 30], [30, 40], [40, 50], [50, 100]]
+
+save_to_server: True
+plot: True

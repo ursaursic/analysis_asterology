@@ -12,90 +12,125 @@ from scipy.signal import find_peaks
 import colorcet as cc
 from typing import Callable
 import matplotlib.pyplot as plt
-from statsmodels.stats.weightstats import ttest_ind
-from scipy.interpolate import make_smoothing_spline
 
 use_matplotlib = True
 
-#######
-# define force calibration parameters
-#######
-force_calibration_params = {
-    1000: [1.74898497e+03, 2.76024353e-02, 1.26564525e+02, 5.08675459e-03],
-    '1000': [1.74898497e+03, 2.76024353e-02, 1.26564525e+02, 5.08675459e-03],
-    '1000_PS': [3.48859792e+01, 1.69776141e-03, 6.03526520e+02, 1.38458207e-02], 
-    500: [3.48859792e+01, 1.69776141e-03, 6.03526520e+02, 1.38458207e-02], 
-    250: [3.48859792e+01, 1.69776141e-03, 6.03526520e+02, 1.38458207e-02]
-}
-
-
-window = 1/3 # the window for background subtraction
+window = 1/2 # the window for background subtraction
 
 ################################################################################
 # FUNCTIONS FOR add_info_to_df
 ################################################################################
 
-def plot_tip(df_tracks: pd.DataFrame, tip_end: [int, int], save_img_to_path: str, pix_size: float) -> None:
+def load_measurements_info(filepath_measurements_info: str) -> pd.DataFrame:
+    '''
+    Load the measurements info sheet. Rows without pulse information (not filled in yet) are skipped.
+    '''
+    df_general_info = pd.read_csv(filepath_measurements_info, delimiter=';', encoding='utf-8')
+    pulse_columns = ['first_pulse (frame)', 'last_pulse (frame)', 't_on (frame)', 't_off (frame)']
+    missing = df_general_info[pulse_columns].isna().any(axis=1)
+    for filepath in df_general_info.loc[missing, 'trackmate_file']:
+        print(f'Skipping {os.path.basename(filepath)}: pulse information missing in the info sheet.')
+    df_general_info = df_general_info[~missing].reset_index(drop=True)
+    # the pulse period can be a non-integer number of frames (when dt is slightly off), default is t_on + t_off
+    if 'period (frame)' not in df_general_info.columns:
+        df_general_info['period (frame)'] = np.nan
+    df_general_info['period (frame)'] = df_general_info['period (frame)'].fillna(df_general_info['t_on (frame)'] + df_general_info['t_off (frame)'])
+    return df_general_info
+
+
+def get_magnet_info(df_general_info: pd.DataFrame, idx: int) -> list:
+    '''
+    Pulse information of one measurement: [first_pulse, last_pulse, t_on, t_off, period].
+    first_pulse (1-indexed frame at which the magnet turns on) and period (frames) can be non-integer, t_on and t_off are integer frames.
+    '''
+    row = df_general_info.iloc[idx]
+    return [float(row['first_pulse (frame)']), int(row['last_pulse (frame)']), int(row['t_on (frame)']), int(row['t_off (frame)']), float(row['period (frame)'])]
+
+
+def find_tip(tip_file: str, tip_thresh=1000) -> list:
+    img = cv2.imread(tip_file, cv2.IMREAD_UNCHANGED)
+    img_blurred = cv2.GaussianBlur(img, (0, 0), sigmaX=15)
+    tip_mask = img_blurred < tip_thresh
+    tip_outline = np.array([[0, 0]])
+    for i in range(200, 800):
+        for j in range(1, 300):
+            if np.sum(tip_mask[i, j] != tip_mask[i-1:i+1, j-1:j+1])==2:
+                tip_outline = np.concatenate([tip_outline, [[j, i]]], axis=0)
+
+    tip_outline = np.delete(tip_outline, 0, axis=0)
+
+    if tip_outline.shape[0] > 10: 
+        return tip_outline
+
+    else:
+        print("No tip found... try another threshold.")
+        return False
+    
+
+def plot_tip(df_tracks: pd.DataFrame, tip: list, save_img_to_path: str, pix_size: float) -> None:
     '''
     Plot where the tip is in relationship to all the tracks. Save the images for sanity check.
     '''
-
     # plot in pixels
     tracks_x, tracks_y = df_tracks['POSITION_X'].values, df_tracks['POSITION_Y'].values
     plt.figure()
-    plt.plot(tip_end[0], tip_end[1], 'ro')
+    if len(tip) > 2:
+        for i in range(len(tip)):
+            plt.plot(tip[i][0], tip[i][1], 'r.', zorder=10)
     plt.plot(tracks_x/pix_size, tracks_y/pix_size, 'g.', alpha =0.2)
     plt.xlim(left=0)
-    plt.ylim(bottom=0, top=np.max((np.max(tracks_y)/pix_size, 2*tip_end[1])))
+    plt.ylim(bottom=0, top=np.max((np.max(tracks_y)/pix_size, 2*tip[0][1])))
     plt.savefig(save_img_to_path)
     plt.close()
 
 
-def calculate_distance_from_tip(df: pd.DataFrame, tip: list, pix_size: float) -> None:
+def calculate_distance_from_tip(df: pd.DataFrame, tip: list) -> None:
     '''
     Calculates distance from the tip end point (tip_point is in pixels) to bead and adds this to the dataframe df. The tracks POSITION_X and POSITION_Y are in um. 
     '''
     if len(tip) == 2:
-        df['DISTANCE [um]'] = np.sqrt((df['POSITION_X']-tip[0]*pix_size)**2+(df['POSITION_Y']-tip[1]*pix_size)**2)
+        df['DISTANCE [um]'] = np.sqrt((df['POSITION_X']-tip[0])**2+(df['POSITION_Y']-tip[1])**2)
+    
+    else: 
+        # Stack DataFrame coordinates into a (N, 2) array
+        positions = df[['POSITION_X', 'POSITION_Y']].values
 
+        # Compute distances to all tip points
+        distances = np.linalg.norm(positions[:, None, :] - tip[None, :, :], axis=2)
 
-def filter_tracks(df: pd.DataFrame, tip_x:int, min_length: int = 150) -> pd.DataFrame:
-    df_filtered = pd.DataFrame(columns=df.columns)
-    for track_id in df['TRACK_ID'].unique():
-        track = df[df['TRACK_ID'] == track_id]
-        track_filtered = track[track['POSITION_X'] > tip_x]
-        if len(track_filtered) >= min_length:
-            df_filtered = pd.concat([df_filtered, track_filtered], ignore_index=True)
-    return df_filtered
+        # Find minimum distance for each row
+        df['DISTANCE [um]'] = distances.min(axis=1)
+
 
 
 def add_magnet_status(df: pd.DataFrame, magnet_info: list[int]) -> None:
     '''
     Add the information weather the magnemagnet is on or off. 
     '''
-    first_pulse, last_pulse, t_on, t_off = magnet_info
+    first_pulse, last_pulse, t_on, t_off, period = magnet_info
     # number of pulses to take into account:
-    N_pulses = (last_pulse - first_pulse)//(t_on+t_off) + 1
+    N_pulses = int((last_pulse - first_pulse)//period) + 1
 
-    # Add info about the magnet into the df
-    magnet_pulses = np.array([[first_pulse + j*(t_on+t_off) + i - 1 for i in range(0, t_on)] for j in range(N_pulses+1)])
-    
+    # first frame of each pulse, the period can be a non-integer number of frames, so round each onset separately (no drift)
+    pulse_starts = [int(np.round(first_pulse - 1 + j*period)) for j in range(N_pulses+2)]
+    magnet_pulses = np.array([[pulse_starts[j] + i for i in range(0, t_on)] for j in range(N_pulses+1)])
+
     df['MAGNET_STATUS'] = [int(1) if df['FRAME'].values[i] in magnet_pulses else int(0) for i in range(len(df))]
     df['PULSE_NUMBER'] = 0
-    for (i, pulse) in enumerate(magnet_pulses):
-        df.loc[df['FRAME'].isin(range(pulse[0], pulse[0]+t_on+t_off)), 'PULSE_NUMBER'] = int(i+1)
+    for j in range(N_pulses+1):
+        df.loc[df['FRAME'].isin(range(pulse_starts[j], pulse_starts[j+1])), 'PULSE_NUMBER'] = int(j+1)
     
 
-def calculate_force(df: pd.DataFrame, calibration: int | str):
+def calculate_force(df: pd.DataFrame, calibration_params):
     '''
     Calculates force at the distance of the bead, depending on the force calibration parameters (defined above).
     '''
-    a1, k1, a2, k2 = force_calibration_params[calibration]
-    df['FORCE [pN]'] = a1*np.exp(-df['DISTANCE [um]']*k1)+a2*np.exp(-df['DISTANCE [um]']*k2)
+    a1, k1, a2, k2 = calibration_params
+    df['FORCE [pN]'] = a1*np.exp(-df['DISTANCE [um]']*k1) + a2*np.exp(-df['DISTANCE [um]']*k2)
     df.loc[df['MAGNET_STATUS']==0, 'FORCE [pN]'] = 0
 
 
-def add_calculated_displacement(df: pd.DataFrame) -> pd.DataFrame:
+def add_calculated_displacement(df: pd.DataFrame,  magnet_info: list[int]) -> pd.DataFrame:
     '''
     This function substracts the signal from the background (so that we get increasing displacement after each first point of the new pulse). It creates a new column in the df dataframe with the displacement values after each pulse. 
 
@@ -106,33 +141,37 @@ def add_calculated_displacement(df: pd.DataFrame) -> pd.DataFrame:
 
     Returns none, because the point is to add a column into the dataframe. 
     '''
+    first_pulse, last_pulse, t_on, t_off, period_length = magnet_info
+
     df = df.sort_values(by='FRAME')
 
     # Calculate displacement without background correction
     df['DISPLACEMENT [um]'] = np.nan
     for idx in df['TRACK_ID'].unique():
         track = df[df["TRACK_ID"] == idx]
-        for pulse in df['PULSE_NUMBER'].unique():
+        track = track.sort_values(by='FRAME')
+        for pulse in track['PULSE_NUMBER'].unique():
             data = df.loc[(df['TRACK_ID']==idx) & (df["PULSE_NUMBER"]==pulse), 'DISTANCE [um]'].values
             if len(data)>0:
                 displacement = data[0] - data
                 df.loc[(df['TRACK_ID']==idx) & (df["PULSE_NUMBER"]==pulse), 'DISPLACEMENT [um]'] = displacement
 
 
-    df = add_flow_slope(df)
+    df = add_flow_slope(df, t_on, t_off)
     # Calculate dispolacement with background correction
     df['CORRECTED DISPLACEMENT [um]'] = np.nan
 
+
     for idx in df['TRACK_ID'].unique():
         track = df[df["TRACK_ID"] == idx]
-        period_length = max([len(track[track["PULSE_NUMBER"]==pulse]['FRAME'].values) for pulse in track['PULSE_NUMBER'].unique()])
-        if len(track) < period_length:
+        track = track.sort_values(by='FRAME')
+        if len(track) < 2*period_length:
             continue
         # background is calculated as accelerated movement
         background_func = lambda t, t_1, x_1, k_1, k_2: x_1 + k_1*(t-t_1) + (k_2-k_1)/(2*(period_length))*(t-t_1)**2
 
         for pulse in track['PULSE_NUMBER'].unique()[:-1]:
-            if len(track[track["PULSE_NUMBER"]==pulse+1]) < 3/4*period_length:
+            if len(track[track["PULSE_NUMBER"]==(pulse+1)]) < (period_length-1):
                 continue
             popt_1 = track.loc[track["PULSE_NUMBER"]==pulse,  ["CORRECTION_k", "CORRECTION_N"]].values[0]
             popt_2 = track.loc[track["PULSE_NUMBER"]==pulse+1,  ["CORRECTION_k", "CORRECTION_N"]].values[0]
@@ -150,7 +189,7 @@ def add_calculated_displacement(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def add_flow_slope(df: pd.DataFrame) -> pd.DataFrame:
+def add_flow_slope(df: pd.DataFrame, t_on, t_off) -> pd.DataFrame:
     '''
     This function checks out the bead tracks. It takes into account the last window*length of the OFF phase before the new period starts. It calculates the slopes where possible and adds them into the data frame.  
     ---
@@ -163,15 +202,14 @@ def add_flow_slope(df: pd.DataFrame) -> pd.DataFrame:
     
     for idx in df['TRACK_ID'].unique():
         track = df[df["TRACK_ID"] == idx]
+        track = track.sort_values(by='FRAME')
         for pulse in track['PULSE_NUMBER'].unique():
-            if len(track[track['PULSE_NUMBER']==pulse]) <= 15:
+            if len(track[track['PULSE_NUMBER']==pulse]) < (t_on+t_off-2):
                 continue
-            magnet_off_length = len(track.loc[(track['PULSE_NUMBER']==pulse)&(track['MAGNET_STATUS']==0), 'FRAME'])
-            xdata = track.loc[track['PULSE_NUMBER']==pulse, 'FRAME'].values[-int(window*magnet_off_length):]
-            ydata = track.loc[track['PULSE_NUMBER']==pulse, 'DISTANCE [um]'].values[-int(window*magnet_off_length):]
+            xdata = track.loc[track['PULSE_NUMBER']==pulse, 'FRAME'].values[-int(window*t_off):]
+            ydata = track.loc[track['PULSE_NUMBER']==pulse, 'DISTANCE [um]'].values[-int(window*t_off):]
             f = lambda x, *p: p[0]*x + p[1]
             popt, pcov = curve_fit(f, xdata, ydata, p0=[0, 10])
-            # if (np.sqrt(pcov[1][1])/popt[1] < 1) & (np.sqrt(pcov[0][0])/popt[0] < 1) & (MSE(xdata, ydata, f, popt) < 0.5):
             df.loc[(df["TRACK_ID"]==idx) & (track['PULSE_NUMBER']==pulse), ['CORRECTION_k', 'CORRECTION_k_ERR', 'CORRECTION_N', 'CORRECTION_N_ERR']] = [popt[0], pcov[0][0], popt[1], pcov[1][1]]
     return df
 
@@ -249,72 +287,35 @@ def KV_full(t, k, eta, F_0, t_1) -> np.ndarray:
 def get_fit_jeff_full(xfit, xdata, ydata, F_0, t_1, sigma=None) -> np.ndarray:
     jeff_full_for_fit = lambda t, k, eta_1, eta_2: jeff_full(t, k, eta_1, eta_2, F_0, t_1)
 
-    popt, pcov = curve_fit(jeff_full_for_fit, xdata, ydata, p0=[20, 20, 50], bounds=([0.5, 0.5, 0.5], [10e5, 10e5, 10e5]), sigma=sigma, nan_policy='omit') # lower bounds to prevent exponent to overflow
+    popt, pcov = curve_fit(jeff_full_for_fit, xdata, ydata, p0=[10, 100, 100], bounds=([0.01, 0.01, 0.01], [10000, 10000, 10000]), sigma=sigma, nan_policy='omit') # lower bounds to prevent exponent to overflow
 
     yfit = jeff_full_for_fit(xfit, *popt)
 
     return yfit, popt, pcov
 
 
-def get_fit_KV_full(xfit, xdata, ydata, F_0, t_1, sigma=None) -> np.ndarray:
-    KV_full_for_fit = lambda t, k, eta: KV_full(t, k, eta, F_0, t_1)
 
-    popt, pcov = curve_fit(KV_full_for_fit, xdata, ydata, p0=[30, 40], bounds=([0.5, 0.5], [10e5, 10e5]), sigma=sigma, nan_policy='omit')  # lower bounds to prevent exponent to overflow
-
-    yfit = KV_full_for_fit(xfit, *popt)
-
-    return yfit, popt, pcov
-
-
-def calculate_KV_fit_params(time_data, displacement_full, avg_force, t_1, dt, sigma, plot=False):
-    time_fit = np.linspace(0, len(time_data) * dt, 100)
-
-    displacement_fit_KV, popt_KV, pcov_KV = get_fit_KV_full(time_fit, time_data, displacement_full, avg_force, t_1, sigma)
-
-    params = ['k', 'eta']
-
-    k_KV, eta_KV = popt_KV
-    k_KV_err, eta_KV_err = [np.sqrt(pcov_KV[0][0]), np.sqrt(pcov_KV[1][1])]
-    yfit_KV = KV_full(np.array(time_data), k_KV, eta_KV, avg_force, t_1)
-    R_sq_KV = r_squared(np.array(displacement_full), np.array(yfit_KV))
-
-    text_KV = ''
-    for i in range(len(popt_KV)):
-        text_KV += f"{params[i]}: {round(popt_KV[i], 2)} +/- {round(np.sqrt(pcov_KV[i][i]), 2)}\n"
-    text_KV += f"$R^2$: {round(R_sq_KV, 2)}\n"
-    
-    if plot:
-        plt.plot(time_fit, displacement_fit_KV, 'r--', label = f'KV fit: {text_KV}')
-
-    return k_KV, eta_KV, k_KV_err, eta_KV_err, R_sq_KV
-
-
-def calculate_Jeff_fit_params(time_data, displacement_data, avg_force, t_1, dt, sigma, plot=False):
+def calculate_Jeff_fit_params(time_data, displacement_full, avg_force, t_1, dt, sigma, plot=False):
     params = ['k', 'eta_1', 'eta_2']
     
     # find fit parameters
-    time_fit = np.linspace(0, time_data[-1], 100)
+    time_fit = np.linspace(0, len(time_data) * dt, 100)
+    displacement_fit, popt, pcov = get_fit_jeff_full(time_fit, time_data, displacement_full, avg_force, t_1, sigma)
 
-    try:
-        displacement_fit, popt, pcov = get_fit_jeff_full(time_fit, time_data, displacement_data, avg_force, t_1, sigma)
+    k, eta_1, eta_2 = popt
+    k_err, eta_1_err, eta_2_err = [np.sqrt(pcov[0][0]), np.sqrt(pcov[1][1]), np.sqrt(pcov[2][2])]
+    yfit = jeff_full(np.array(time_data), k, eta_1, eta_2, avg_force, t_1)
+    R_sq = r_squared(np.array(displacement_full), np.array(yfit))
 
-        k, eta_1, eta_2 = popt
-        k_err, eta_1_err, eta_2_err = [np.sqrt(pcov[0][0]), np.sqrt(pcov[1][1]), np.sqrt(pcov[2][2])]
-        yfit = jeff_full(np.array(time_data), k, eta_1, eta_2, avg_force, t_1)
-        R_sq = r_squared(np.array(displacement_data), np.array(yfit))
+    text = ''
+    for i in range(len(popt)):
+        text += f"{params[i]}: {round(popt[i], 2)} +/- {round(np.sqrt(pcov[i][i]), 2)}\n"
+    text += f"$R^2$: {round(R_sq, 2)}\n"
 
-        text = ''
-        for i in range(len(popt)):
-            text += f"{params[i]}: {round(popt[i], 2)} +/- {round(np.sqrt(pcov[i][i]), 2)}\n"
-        text += f"$R^2$: {round(R_sq, 2)}\n"
+    if plot:
+        plt.plot(time_fit, displacement_fit, 'k--', label=f'fit: {text}')
 
-        if plot:
-            plt.plot(time_fit, displacement_fit, 'k--', label=f'fit: {text}')
-
-        return k, eta_1, eta_2, k_err, eta_1_err, eta_2_err, R_sq
-    except RuntimeError as e:
-        print(f"Error in fitting: {e}")
-        return np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan
+    return k, eta_1, eta_2, k_err, eta_1_err, eta_2_err, R_sq
 
 
 def check_differentiable(time_data, k, eta_1, eta_2, avg_force, t_1, dt, plot=False):
@@ -341,62 +342,136 @@ def check_differentiable(time_data, k, eta_1, eta_2, avg_force, t_1, dt, plot=Fa
     return fit_divisible
 
 
+def filter_data_recovery(df: pd.DataFrame) -> pd.DataFrame:
+    '''
+    Filter the data based on the recovery phase. 
+    '''
+    df_filtered = df[(df['relative_dif']<1)&(df['relative_dif']>0)]
+    return df_filtered
+
+
+def creep_relaxation_metrics(df_pulse: pd.DataFrame, displacement_column: str) -> dict:
+    '''
+    Describe how clearly one pulse (one track during one magnet pulse) shows creep and relaxation.
+    noise:      displacement noise per frame, from the second differences (insensitive to the smooth creep/relaxation itself)
+    creep:      peak displacement around the switch-off minus the displacement at the start of the pulse
+                (the peak is taken over the end of ON and the first OFF frames, as the bead can still move 1-2 frames after the switch-off)
+    relaxation: peak displacement minus the displacement early in the OFF phase
+    rebound:    how much the bead moves back toward the tip later in the OFF phase (late OFF minus early OFF), e.g. due to drift
+    '''
+    df_pulse = df_pulse.sort_values(by='FRAME')
+    x = df_pulse[displacement_column].values
+    magnet_on = df_pulse['MAGNET_STATUS'].values == 1
+    x_on, x_off = x[magnet_on], x[~magnet_on]
+    if len(x_on) < 5 or len(x_off) < 8 or np.isnan(x).any():
+        return dict(noise=np.nan, creep=np.nan, relaxation=np.nan, rebound=np.nan)
+
+    second_differences = np.diff(x, 2)
+    noise = 1.4826*np.median(np.abs(second_differences - np.median(second_differences))) / np.sqrt(6)
+    peak = pd.Series(np.concatenate([x_on[-3:], x_off[:2]])).rolling(2).mean().max()
+    early_off = np.median(x_off[2:len(x_off)//2])
+    late_off = np.median(x_off[len(x_off)//2:])
+    return dict(noise=noise, creep=peak - np.mean(x_on[:2]), relaxation=peak - early_off, rebound=late_off - early_off)
+
+
+def is_clear_creep_relaxation(metrics: dict, pulse_filter: dict) -> bool:
+    '''
+    Keep only pulses with an obvious creep and relaxation response:
+    - creep at least min_creep_snr times the noise and at least min_creep_um,
+    - relaxation at least min_relaxation_snr times the noise,
+    - no strong drift back toward the tip later in the OFF phase (rebound at most max_rebound_snr times the noise or max_rebound_fraction of the creep).
+    '''
+    noise, creep, relaxation, rebound = metrics['noise'], metrics['creep'], metrics['relaxation'], metrics['rebound']
+    if np.isnan(noise) or noise == 0:
+        return False
+    return ((creep >= pulse_filter['min_creep_snr']*noise) and (creep >= pulse_filter['min_creep_um'])
+            and (relaxation >= pulse_filter['min_relaxation_snr']*noise)
+            and (rebound <= max(pulse_filter['max_rebound_snr']*noise, pulse_filter['max_rebound_fraction']*creep)))
+
+
+def filter_data_model_independent(df: pd.DataFrame(), t_on, t_off, displacement_column, pulse_filter: dict=None) -> pd.DataFrame():
+    '''
+    Keep pulses with a complete ON and OFF phase and a creep-relaxation shape.
+    pulse_filter (optional, from the config): additionally keep only pulses with an obvious creep and relaxation response, see is_clear_creep_relaxation.
+    '''
+    df['USEABLE'] = np.zeros(len(df))
+    for track_id in df['TRACK_ID'].unique():
+        df_track = df[df['TRACK_ID']==track_id]
+        for pulse in df_track['PULSE_NUMBER'].unique():
+            df_pulse = df_track[df_track['PULSE_NUMBER']==pulse]
+            
+            # conditions = (len(df_pulse[df_pulse['MAGNET_STATUS']==1]) > (t_on-2))&(len(df_pulse[df_pulse['MAGNET_STATUS']==0])>(t_off-2))&((df_pulse.loc[df_pulse['MAGNET_STATUS']==1, 'CORRECTED DISPLACEMENT [um]']>=0).all())&(df_pulse.loc[df_pulse['MAGNET_STATUS']==1, 'CORRECTED DISPLACEMENT [um]'].mean() < df_pulse.loc[df_pulse['MAGNET_STATUS']==0, 'CORRECTED DISPLACEMENT [um]'].mean() < 1.2*df_pulse.loc[df_pulse['MAGNET_STATUS']==1, 'CORRECTED DISPLACEMENT [um]'].max())&(df_pulse['CORRECTED DISPLACEMENT [um]'][1:(t_on+t_off-5)].mean() > -5)
+
+            conditions = (len(df_pulse[df_pulse['MAGNET_STATUS']==1]) > (t_on-2))&(len(df_pulse[df_pulse['MAGNET_STATUS']==0])>(t_off-2))&(df_pulse.loc[df_pulse['MAGNET_STATUS']==1, 'CORRECTED DISPLACEMENT [um]'].mean() < df_pulse.loc[df_pulse['MAGNET_STATUS']==0, 'CORRECTED DISPLACEMENT [um]'].mean() < 1.2*df_pulse.loc[df_pulse['MAGNET_STATUS']==1, 'CORRECTED DISPLACEMENT [um]'].max())&(df_pulse['CORRECTED DISPLACEMENT [um]'][1:(t_on+t_off-5)].mean() > -0.2*df_pulse.loc[df_pulse['MAGNET_STATUS']==1, 'CORRECTED DISPLACEMENT [um]'].max())
+
+
+            # conditions = (len(df_pulse[df_pulse['MAGNET_STATUS']==1]) > t_on-2)&(len(df_pulse[df_pulse['MAGNET_STATUS']==0])>t_off-2)
+            
+            if conditions and pulse_filter is not None:
+                conditions = is_clear_creep_relaxation(creep_relaxation_metrics(df_pulse, displacement_column), pulse_filter)
+
+            if conditions:
+                df.loc[(df['TRACK_ID']==track_id)&(df['PULSE_NUMBER']==pulse), 'USEABLE'] = 1
+
+    df_filtered = df[df['USEABLE']==1].dropna(subset=displacement_column)
+    return df_filtered
+
+
 
 ################################################################################
 # FUNCTIONS FOR PLOTTING
 ################################################################################
 
-def plot_trajectories(filename: str, df: pd.DataFrame, comments: str, save_to_filepath: str='ipynb', show_background_fit=False):
+def plot_trajectories(filename: str, df: pd.DataFrame, comments: str, dt, magnet_info, save_to_filepath: str='ipynb', show_background_fit=True):
     if len(df) < 10:
         return None
 
     fig, ax = plt.subplots(figsize=(8, 5))
 
     ax.set_title(f'{filename}\ncomments: {comments}')
-    ax.set_xlabel('Frame')
+    ax.set_xlabel('Time (s)')
     ax.set_ylabel('Distance from tip (um)')
 
     # Scatter plot for Magnet ON and OFF
     df_on = df[df["MAGNET_STATUS"] == 1]
     df_off = df[df["MAGNET_STATUS"] == 0]
 
-    ax.scatter(df_on['FRAME'], df_on['DISTANCE [um]'], alpha=0.5, color='green', s=5, label='Magnet ON')
-    ax.scatter(df_off['FRAME'], df_off['DISTANCE [um]'], alpha=0.5, color='blue', s=5, label='Magnet OFF')
+    ax.scatter(df_on['FRAME']*dt, df_on['DISTANCE [um]'], alpha=0.5, color='green', s=5, label='Magnet ON')
+    ax.scatter(df_off['FRAME']*dt, df_off['DISTANCE [um]'], alpha=0.5, color='blue', s=5, label='Magnet OFF')
+
+    first_pulse, last_pulse, t_on, t_off, period_length = magnet_info
 
     if show_background_fit:
         for idx in df['TRACK_ID'].unique():
-            track = df[df["TRACK_ID"] == idx]
+            track = df[(df["TRACK_ID"] == idx)&(df['FRAME']>=first_pulse)&(df['FRAME']<=last_pulse)]
+            track = track.sort_values(by='FRAME')
             pulses = track['PULSE_NUMBER'].unique()
-            period_length = max([
-                len(track[track["PULSE_NUMBER"] == pulse]['FRAME'].values) for pulse in pulses
-            ])
 
             for pulse in pulses:
                 pulse_track = track[track["PULSE_NUMBER"] == pulse]
-                if len(pulse_track) < 1/4 * period_length:
+                if len(pulse_track) < 1/4 * period_length or len(pulse_track) > 50:
                     continue
 
                 magnet_off = pulse_track[pulse_track["MAGNET_STATUS"] == 0]
-                magnet_off_length = len(magnet_off)
-                if magnet_off_length == 0:
+                if len(magnet_off) < (t_off-1):
                     continue
 
-                xdata = pulse_track["FRAME"].values[-magnet_off_length:]
-                ydata = pulse_track["DISTANCE [um]"].values[-magnet_off_length:]
+                xdata = pulse_track["FRAME"].values[-t_off:]
+                ydata = pulse_track["DISTANCE [um]"].values[-t_off:]
                 popt = pulse_track[["CORRECTION_k", "CORRECTION_N"]].values[0]
                 if popt.size != 0 and not np.isnan(popt).any():
                     k, N = popt
                     f = lambda x: k * x + N
 
                     # Plot data used for fitting
-                    xdata_window = xdata[-int(window * magnet_off_length):]
-                    ydata_window = ydata[-int(window * magnet_off_length):]
-                    ax.scatter(xdata_window, ydata_window, alpha=0.3, s=5, color='red', label='Data for drift fit')
+                    xdata_window = xdata[-int(window * t_off):]
+                    ydata_window = ydata[-int(window * t_off):]
+                    ax.scatter(xdata_window*dt, ydata_window, alpha=0.3, s=5, color='red', label='Data for drift fit')
 
                     # Plot fitted line
                     x_fit = np.linspace(min(xdata), max(xdata), 30)
                     y_fit = f(x_fit)
-                    ax.plot(x_fit, y_fit, '--', alpha=0.8, linewidth=1, color='black', label='Drift fit')
+                    ax.plot(x_fit*dt, y_fit, '--', alpha=0.8, linewidth=1, color='black', label='Drift fit')
 
     # Avoid duplicate legend entries
     handles, labels = ax.get_legend_handles_labels()
@@ -411,10 +486,15 @@ def plot_trajectories(filename: str, df: pd.DataFrame, comments: str, save_to_fi
         plt.close()
 
 
-def plot_displacement(filename: str, df: pd.DataFrame, comments: str, save_to_filepath: str, subtract_background: bool, dt: float) -> None:
-    displacement_column = 'CORRECTED DISPLACEMENT [um]' if subtract_background else 'DISPLACEMENT [um]'
-    if len(df[displacement_column].dropna()) < 10:
+
+def plot_displacement(filename: str, df: pd.DataFrame, comments: str, dt, magnet_info, save_to_filepath: str) -> None:
+    if len(df['CORRECTED DISPLACEMENT [um]'].dropna()) < 10:
         return None
+    
+    first_pulse, last_pulse, t_on, t_off, period = magnet_info
+
+    df = df.sort_values(by='FRAME')
+    df = df[(df['FRAME']>=first_pulse)&(df['FRAME']<=last_pulse)]
 
     fig, ax = plt.subplots(figsize=(8, 6))
     ax.set_title(f'{filename}\ncomments: {comments}')
@@ -423,12 +503,16 @@ def plot_displacement(filename: str, df: pd.DataFrame, comments: str, save_to_fi
 
     colors = cc.b_glasbey_category10
     for color, (track, g) in zip(colors, df.groupby('TRACK_ID')):
-        g = g.dropna(subset=[displacement_column])
-        displacement = g[displacement_column]
+        if 'CORRECTED DISPLACEMENT [um]' in df.columns:
+            g = g.dropna(subset=['CORRECTED DISPLACEMENT [um]'])
+            displacement = g['CORRECTED DISPLACEMENT [um]']
+        else:
+            g = g.dropna(subset=['DISPLACEMENT [um]'])
+            displacement = g['DISPLACEMENT [um]']
 
         time = g['FRAME'] * dt
 
-        if len(time) > 10:
+        if len(time) > 4:
             ax.plot(time, displacement, '.-', markersize=3, alpha=0.5, color=color, label=f'{track}')
 
     # Avoid duplicate legend entries
@@ -436,7 +520,6 @@ def plot_displacement(filename: str, df: pd.DataFrame, comments: str, save_to_fi
     unique = dict(zip(labels, handles))
     ax.legend(unique.values(), unique.keys(), loc='right', fontsize='small')
 
-    plt.tight_layout()
     if save_to_filepath == 'ipynb':
         plt.show()
     else:
@@ -444,7 +527,22 @@ def plot_displacement(filename: str, df: pd.DataFrame, comments: str, save_to_fi
         plt.close()
 
 
-# Bootstrapping with optional weighting
+
+# viscosity 
+
+def calculate_viscosity(displacement, force, time):
+    radius = 2.8/2  # in um
+    viscosity = 1000*(force * time) / (displacement*6*np.pi*radius) # in m Pa.s
+    return viscosity
+
+
+def fit_viscosity(conc, eta_0, eta_intrinsic, kappa):
+    return eta_0*(1 + eta_intrinsic*conc + kappa*(eta_intrinsic*conc)**2)
+
+
+
+# STATISTICS
+
 def weighted_bootstrap(data, func=np.mean, weights=None, n_resamples=1000, rng=None):
     '''
     Perform weighted bootstrapping on input data to estimate confidence intervals for a given statistic.
@@ -492,65 +590,3 @@ def weighted_bootstrap(data, func=np.mean, weights=None, n_resamples=1000, rng=N
     ci = np.percentile(statistic, [2.5, 97.5], axis=0)
 
     return np.mean(statistic, axis=0), ci
-
-
-def filter_data_params(df: pd.DataFrame()) -> pd.DataFrame():
-    r_sq_min = 0.5
-    # filter out the unreasonable tracks
-    df_filtered = df[
-        (df['R_SQUARED_fit'] >= r_sq_min) &
-        (df['k_err']/df['k'] < 1) &
-        (df['eta_1_err']/df['eta_1'] < 1) &
-        (df['eta_2_err']/df['eta_2'] < 1)  
-    ]
-    return df_filtered
-
-
-def filter_data_recovery(df: pd.DataFrame) -> pd.DataFrame:
-    '''
-    Filter the data based on the recovery phase. 
-    '''
-    df_filtered = df[(df['relative_dif']<1)&(df['relative_dif']>0)]
-    return df_filtered
-
-
-
-
-def filter_data_model_independent(df: pd.DataFrame(), t_on, t_off, displacement_column) -> pd.DataFrame():
-    df['USEABLE'] = np.zeros(len(df))
-    for track_id in df['TRACK_ID'].unique():
-        df_track = df[df['TRACK_ID']==track_id]
-        for pulse in df_track['PULSE_NUMBER'].unique():
-            df_pulse = df_track[df_track['PULSE_NUMBER']==pulse]
-            
-            conditions = (len(df_pulse[df_pulse['MAGNET_STATUS']==1]) == t_on)&(len(df_pulse[df_pulse['MAGNET_STATUS']==0])==t_off)
-
-            if conditions:
-                df.loc[(df['TRACK_ID']==track_id)&(df['PULSE_NUMBER']==pulse), 'USEABLE'] = 1
-
-    df_filtered = df[df['USEABLE']==1].dropna(subset=displacement_column)
-    return df_filtered
-
- 
-
-
-def plot_p_value(param:str, pair: set, df: pd.DataFrame, weights: (np.ndarray, np.ndarray), custom_dict: dict, height_factor=1.2):
-    res = ttest_ind(df.loc[df['MT_STATUS']==pair[0], param].values, 
-                    df.loc[df['MT_STATUS']==pair[1], param].values, weights=weights, alternative='two-sided', usevar='unequal')
-    print(f'P-value for {pair}: {res}')
-    
-    pval = res[1]
-    
-    y_position = df[param].max() * height_factor
-    # print(y_position)
-    plt.hlines(y=y_position, xmin=pair[0], xmax=pair[1], color='black', linestyle='-', alpha=0.8, linewidth=1)
-    plt.text(x=(custom_dict[pair[0]]+custom_dict[pair[1]])/2, y=y_position, s=f'p = {pval:.2g}', ha='center', va='bottom', fontsize=10, color='black')
-
-def get_r2_from_smooth_curves(time_on, time_off, displacement_on, displacement_off):
-    lam = 0.5
-    spl_on = make_smoothing_spline(time_on, displacement_on, lam=lam)
-    spl_off = make_smoothing_spline(time_off, displacement_off, lam=lam)
-    full_smooth = np.concatenate((spl_on(time_on), spl_off(time_off)))
-    full_data = np.concatenate((displacement_on, displacement_off))
-    r2 = r_squared(full_data, full_smooth)
-    return r2, full_smooth
